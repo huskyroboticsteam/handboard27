@@ -31,11 +31,6 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define HEARTBEAT_INTERVAL_MS 500
-
-#define STEP_TIM      htim3
-#define STEPPER_WAKE_DELAY_MS 2     // DRV8425 wakes in 1.2 ms max
-#define SLEEP_TIMEOUT_MS      1000
 
 /* Need to verify the timeout ms amount */
 #define HEARTBEAT_INTERVAL_MS 500
@@ -61,31 +56,21 @@
 #define LASERS_PERIPH_ID    0x01
 #define ACTUATOR1_PERIPH_ID 0x02
 #define ACTUATOR2_PERIPH_ID 0x03
-#define FLASLIGHT_PERIPH_ID 0x04
+#define FLASHLIGHT_PERIPH_ID 0x04
 
-/* Old actuator pin defines for reference
- * I redid the pinout to match Altium, so CubeMX generates these pins in
- * main.h now as H1_* and H2_* (like H2_NSLEEP_Pin). Use those names whem
- * you rewrite the actuator functions.
- *
- * ACTUATOR1 was on PA0 to PA4, which the schematic calls H bridge 2,
- * and ACTUATOR2 was on PC13 and PC0 to PC3, which is H bridge 1. 
- * Can you double check which actuator goes to which H bridge?
- *
- * #define ACTUATOR1_NSLEEP    GPIO_PIN_0
- * #define ACTUATOR1_DISABLE   GPIO_PIN_1
- * #define ACTUATOR1_PH        GPIO_PIN_2
- * #define ACTUATOR1_EN        GPIO_PIN_3
- * #define ACTUATOR1_NFAULT    GPIO_PIN_4
- * #define ACTUATOR1_PORT      GPIOA
- *
- * #define ACTUATOR2_NSLEEP    GPIO_PIN_13
- * #define ACTUATOR2_DISABLE   GPIO_PIN_0
- * #define ACTUATOR2_PH        GPIO_PIN_1
- * #define ACTUATOR2_EN        GPIO_PIN_2
- * #define ACTUATOR2_NFAULT    GPIO_PIN_3
- * #define ACTUATOR2_PORT      GPIOC
- */
+#define H1_NSLEEP    GPIO_PIN_13
+#define H1_DISABLE   GPIO_PIN_0
+#define H1_PH        GPIO_PIN_1
+#define H1_EN        GPIO_PIN_2
+#define H1_NFAULT    GPIO_PIN_3
+#define H1_PORT      GPIOC
+
+#define H2_NSLEEP    GPIO_PIN_0
+#define H2_DISABLE   GPIO_PIN_1
+#define H2_PH        GPIO_PIN_2
+#define H2_EN        GPIO_PIN_3
+#define H2_NFAULT    GPIO_PIN_4
+#define H2_PORT      GPIOA
 
 /* USER CODE END PD */
 
@@ -98,6 +83,8 @@
 FDCAN_HandleTypeDef hfdcan2;
 
 TIM_HandleTypeDef htim3;
+TIM_HandleTypeDef htim1;
+TIM_HandleTypeDef htim2;
 
 /* USER CODE BEGIN PV */
 CANHandle_t CANHandle = &hfdcan2;
@@ -138,6 +125,7 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_FDCAN2_Init(void);
 static void MX_TIM3_Init(void);
+
 /* USER CODE BEGIN PFP */
 void Send_Heartbeat(void);
 void Send_LimitSwitch_Alert(void);
@@ -149,16 +137,18 @@ void Stepper_Sleep(void);
 void Lasers_On(void);
 void Lasers_Off(void);
 
-void Flaslight_On(void);
-void Flaslight_Off(void);
+void Flashlight_On(void);
+void Flashlight_Off(void);
 
-void Actuator1_Forward(void);
-void Actuator1_Reverse(void);
+void Actuators_Init(void);
+
+void Actuator1_Forward(uint8_t dutyCycle);
+void Actuator1_Reverse(uint8_t dutyCycle);
 void Actuator1_Brake(void);
 void Actuator1_Off(void);
 
-void Actuator2_Forward(void);
-void Actuator2_Reverse(void);
+void Actuator2_Forward(uint8_t dutyCycle);
+void Actuator2_Reverse(uint8_t dutyCycle);
 void Actuator2_Brake(void);
 void Actuator2_Off(void);
 
@@ -198,15 +188,16 @@ int main(void) {
 	/* Initialize all configured peripherals */
 	MX_GPIO_Init();
 	MX_FDCAN2_Init();
+	MX_TIM1_Init();
+	MX_TIM2_Init();
 	MX_TIM3_Init();
+	Actuators_Init();
 	/* USER CODE BEGIN 2 */
 
 	CANInit(CANHandle, &thisCANDevice);
 	HAL_GPIO_WritePin(GPIOB, CAN_LED_Pin, GPIO_PIN_SET);
 	Lasers_Off();
-	Flaslight_Off();
-	Actuator1_Off();
-	Actuator2_Off();
+	Flashlight_Off();
 
 	last_heartbeat_time = HAL_GetTick();
 
@@ -234,7 +225,7 @@ int main(void) {
 			can_timeout_active = 1;
 			Stepper_Sleep();
 			Lasers_Off();
-			Flaslight_Off();
+			Flashlight_Off();
 			Actuator1_Brake();
 			Actuator2_Brake();
 			actuator1_active = 0;
@@ -304,11 +295,11 @@ int main(void) {
 						Lasers_Off();
 					}
 					failure = 0;
-				} else if (pwmPacket.peripheralID == FLASLIGHT_PERIPH_ID) {
+				} else if (pwmPacket.peripheralID == FLASHLIGHT_PERIPH_ID) {
 					if (pwmPacket.dutyCycle > 0.0f) {
-						Flaslight_On();
+						Flashlight_On();
 					} else {
-						Flaslight_Off();
+						Flashlight_Off();
 					}
 					failure = 0;
 				}
@@ -318,7 +309,7 @@ int main(void) {
 			case (CAN_COMMAND_ID__E_STOP): {
 				Stepper_Sleep();
 				Lasers_Off();
-				Flaslight_Off();
+				Flashlight_Off();
 				Actuator1_Brake();
 				Actuator2_Brake();
 				actuator1_active = 0;
@@ -360,11 +351,13 @@ int main(void) {
 						CANPeripheralPacket_SetLinearActuator_Decode(&rxPacket);
 				if (decoded.peripheralID == ACTUATOR1_PERIPH_ID) {
 					if (decoded.drive > 0) {
-						Actuator1_Forward();
+						uint8_t dutyCycle = (uint8_t)decoded.drive;
+						Actuator1_Forward(dutyCycle);
 						actuator1_active = 1;
 						actuator1_enable_time = HAL_GetTick();
 					} else if (decoded.drive < 0) {
-						Actuator1_Reverse();
+						uint8_t dutyCycle = (uint8_t)(-decoded.drive);
+						Actuator1_Reverse(dutyCycle);
 						actuator1_active = 1;
 						actuator1_enable_time = HAL_GetTick();
 					} else {
@@ -375,11 +368,13 @@ int main(void) {
 					failure = 0;
 				} else if (decoded.peripheralID == ACTUATOR2_PERIPH_ID) {
 					if (decoded.drive > 0) {
-						Actuator2_Forward();
+						uint8_t dutyCycle = (uint8_t)decoded.drive;
+						Actuator2_Forward(dutyCycle);
 						actuator2_active = 1;
 						actuator2_enable_time = HAL_GetTick();
 					} else if (decoded.drive < 0) {
-						Actuator2_Reverse();
+						uint8_t dutyCycle = (uint8_t)(-decoded.drive);
+						Actuator2_Reverse(dutyCycle);
 						actuator2_active = 1;
 						actuator2_enable_time = HAL_GetTick();
 					} else {
@@ -502,6 +497,102 @@ static void MX_FDCAN2_Init(void) {
  * @param None
  * @retval None
  */
+static void MX_TIM1_Init(void) {
+
+	/* USER CODE BEGIN TIM1_Init 0 */
+
+	/* USER CODE END TIM1_Init 0 */
+
+	TIM_ClockConfigTypeDef sClockSourceConfig = { 0 };
+	TIM_MasterConfigTypeDef sMasterConfig = { 0 };
+	TIM_OC_InitTypeDef sConfigOC = { 0 };
+
+	/* USER CODE BEGIN TIM1_Init 1 */
+
+	/* USER CODE END TIM1_Init 1 */
+	htim1.Instance = TIM1;
+	htim1.Init.Prescaler = 15;
+	htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+	htim1.Init.Period = 499;
+	htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+	htim1.Init.RepetitionCounter = 0;
+	htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+	if (HAL_TIM_PWM_Init(&htim1) != HAL_OK) {
+		Error_Handler();
+	}
+	sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+	if (HAL_TIM_ConfigClockSource(&htim1, &sClockSourceConfig) != HAL_OK) {
+		Error_Handler();
+	}
+	sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+	sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+	if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig)
+			!= HAL_OK) {
+		Error_Handler();
+	}
+	sConfigOC.OCMode = TIM_OCMODE_PWM1;
+	sConfigOC.Pulse = 0;
+	sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+	sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
+	sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+	sConfigOC.OCIdleState = TIM_OCIDLESTATE_RESET;
+	sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
+	if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_3) != HAL_OK) {
+		Error_Handler();
+	}
+	/* USER CODE BEGIN TIM1_Init 2 */
+
+	/* USER CODE END TIM1_Init 2 */
+	HAL_TIM_MspPostInit(&htim1);
+
+}
+
+static void MX_TIM2_Init(void) {
+
+	/* USER CODE BEGIN TIM2_Init 0 */
+
+	/* USER CODE END TIM2_Init 0 */
+
+	TIM_ClockConfigTypeDef sClockSourceConfig = { 0 };
+	TIM_MasterConfigTypeDef sMasterConfig = { 0 };
+	TIM_OC_InitTypeDef sConfigOC = { 0 };
+
+	/* USER CODE BEGIN TIM2_Init 1 */
+
+	/* USER CODE END TIM2_Init 1 */
+	htim2.Instance = TIM2;
+	htim2.Init.Prescaler = 15;
+	htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+	htim2.Init.Period = 499;
+	htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+	htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+	if (HAL_TIM_PWM_Init(&htim2) != HAL_OK) {
+		Error_Handler();
+	}
+	sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+	if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK) {
+		Error_Handler();
+	}
+	sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+	sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+	if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig)
+			!= HAL_OK) {
+		Error_Handler();
+	}
+	sConfigOC.OCMode = TIM_OCMODE_PWM1;
+	sConfigOC.Pulse = 0;
+	sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+	sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+	if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_4) != HAL_OK) {
+		Error_Handler();
+	}
+	/* USER CODE BEGIN TIM2_Init 2 */
+
+	/* USER CODE END TIM2_Init 2 */
+	HAL_TIM_MspPostInit(&htim2);
+
+}
+
 static void MX_TIM3_Init(void) {
 
 	/* USER CODE BEGIN TIM3_Init 0 */
@@ -538,6 +629,7 @@ static void MX_TIM3_Init(void) {
 	/* USER CODE END TIM3_Init 2 */
 
 }
+
 
 /**
  * @brief GPIO Initialization Function
@@ -695,44 +787,90 @@ void Lasers_Off(void) {
 	HAL_GPIO_WritePin(LMOSFET_GPIO_Port, LMOSFET_Pin, GPIO_PIN_RESET);
 }
 
-void Flaslight_On(void) {
+void Flashlight_On(void) {
 	HAL_GPIO_WritePin(FMOSFET_GPIO_Port, FMOSFET_Pin, GPIO_PIN_SET);
 }
 
-void Flaslight_Off(void) {
+void Flashlight_Off(void) {
 	HAL_GPIO_WritePin(FMOSFET_GPIO_Port, FMOSFET_Pin, GPIO_PIN_RESET);
 }
 
-void Actuator1_Forward(void) {
-	// TODO: rewrite for new H bridge driver (H1_ pins)
+void Actuators_Init(void) {
+    HAL_GPIO_WritePin(H1_NSLEEP_GPIO_Port, H1_NSLEEP_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(H2_NSLEEP_GPIO_Port, H2_NSLEEP_Pin, GPIO_PIN_SET);
+
+    HAL_GPIO_WritePin(H1_DISABLE_GPIO_Port, H1_DISABLE_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(H2_DISABLE_GPIO_Port, H2_DISABLE_Pin, GPIO_PIN_SET);
+
+    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
+    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4);
+
+    Actuator1_Off();
+    Actuator2_Off();
 }
 
-void Actuator1_Reverse(void) {
-	// TODO: rewrite for new H bridge driver (H1_ pins)
+void Actuator1_Forward(uint8_t dutyCycle) {
+    if (dutyCycle > 100) dutyCycle = 100;
+
+    HAL_GPIO_WritePin(H1_DISABLE_GPIO_Port, H1_DISABLE_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(H1_PH_GPIO_Port, H1_PH_Pin, GPIO_PIN_RESET);
+
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, (500 * dutyCycle) / 100);
+
+    HAL_GPIO_WritePin(H1_DISABLE_GPIO_Port, H1_DISABLE_Pin, GPIO_PIN_RESET);
+}
+
+void Actuator1_Reverse(uint8_t dutyCycle) {
+    if (dutyCycle > 100) dutyCycle = 100;
+
+    HAL_GPIO_WritePin(H1_DISABLE_GPIO_Port, H1_DISABLE_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(H1_PH_GPIO_Port, H1_PH_Pin, GPIO_PIN_SET);
+
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, (500 * dutyCycle) / 100);
+
+    HAL_GPIO_WritePin(H1_DISABLE_GPIO_Port, H1_DISABLE_Pin, GPIO_PIN_RESET);
 }
 
 void Actuator1_Brake(void) {
-	// TODO: rewrite for new H bridge driver (H1_ pins)
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, 0);
+    HAL_GPIO_WritePin(H1_DISABLE_GPIO_Port, H1_DISABLE_Pin, GPIO_PIN_RESET);
 }
 
 void Actuator1_Off(void) {
-	// TODO: rewrite for new H bridge driver (H1_ pins)
+    HAL_GPIO_WritePin(H1_DISABLE_GPIO_Port, H1_DISABLE_Pin, GPIO_PIN_SET);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, 0);
 }
 
-void Actuator2_Forward(void) {
-	// TODO: rewrite for new H bridge driver (H2_ pins)
+void Actuator2_Forward(uint8_t dutyCycle) {
+    if (dutyCycle > 100) dutyCycle = 100;
+
+    HAL_GPIO_WritePin(H2_DISABLE_GPIO_Port, H2_DISABLE_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(H2_PH_GPIO_Port, H2_PH_Pin, GPIO_PIN_RESET);
+
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, (500 * dutyCycle) / 100);
+
+    HAL_GPIO_WritePin(H2_DISABLE_GPIO_Port, H2_DISABLE_Pin, GPIO_PIN_RESET);
 }
 
-void Actuator2_Reverse(void) {
-	// TODO: rewrite for new H bridge driver (H2_ pins)
+void Actuator2_Reverse(uint8_t dutyCycle) {
+    if (dutyCycle > 100) dutyCycle = 100;
+
+    HAL_GPIO_WritePin(H2_DISABLE_GPIO_Port, H2_DISABLE_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(H2_PH_GPIO_Port, H2_PH_Pin, GPIO_PIN_SET);
+
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, (500 * dutyCycle) / 100);
+
+    HAL_GPIO_WritePin(H2_DISABLE_GPIO_Port, H2_DISABLE_Pin, GPIO_PIN_RESET);
 }
 
 void Actuator2_Brake(void) {
-	// TODO: rewrite for new H bridge driver (H2_ pins)
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 0);
+    HAL_GPIO_WritePin(H2_DISABLE_GPIO_Port, H2_DISABLE_Pin, GPIO_PIN_RESET);
 }
 
 void Actuator2_Off(void) {
-	// TODO: rewrite for new H bridge driver (H2_ pins)
+    HAL_GPIO_WritePin(H2_DISABLE_GPIO_Port, H2_DISABLE_Pin, GPIO_PIN_SET);
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 0);
 }
 
 void Send_Heartbeat(void) {

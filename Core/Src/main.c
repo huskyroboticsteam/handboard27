@@ -124,6 +124,8 @@ static volatile uint32_t steps_remaining = 0;
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_FDCAN2_Init(void);
+static void MX_TIM1_Init(void);
+static void MX_TIM2_Init(void);
 static void MX_TIM3_Init(void);
 
 /* USER CODE BEGIN PFP */
@@ -191,9 +193,8 @@ int main(void) {
 	MX_TIM1_Init();
 	MX_TIM2_Init();
 	MX_TIM3_Init();
-	Actuators_Init();
 	/* USER CODE BEGIN 2 */
-
+	Actuators_Init();
 	CANInit(CANHandle, &thisCANDevice);
 	HAL_GPIO_WritePin(GPIOB, CAN_LED_Pin, GPIO_PIN_SET);
 	Lasers_Off();

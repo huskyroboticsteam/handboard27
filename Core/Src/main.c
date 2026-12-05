@@ -201,6 +201,7 @@ int main(void) {
 	Flashlight_Off();
 
 	last_heartbeat_time = HAL_GetTick();
+	last_can_rx_time = HAL_GetTick();
 
 	/* USER CODE END 2 */
 
